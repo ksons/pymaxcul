@@ -82,7 +82,7 @@ class CulIoThread(threading.Thread):
 
     def run(self):
         self._init_cul()
-        while not self._stop_requested.isSet():
+        while not self._stop_requested.is_set():
             self._loop()
 
     def _loop(self):
