@@ -61,6 +61,16 @@ DEFAULT_PAIRING_TIMOUT = 30
 BACKOFF_INTERVAL = 10
 MAX_ATTEMPTS = 5
 
+# Message types the CUL firmware acknowledges itself once auto-ack ("Za") is
+# set to our sender id (a-culfw rf_moritz.c, moritz_handleAutoAck). Sending a
+# software ack for these as well costs a full long-preamble transmission and
+# arrives ~200 ms too late for the sender anyway.
+FIRMWARE_ACKED_MESSAGES = (
+    ShutterContactStateMessage,
+    SetTemperatureMessage,
+    PushButtonStateMessage,
+)
+
 
 class MaxConnection(threading.Thread):
     """High level message processing"""
@@ -77,11 +87,16 @@ class MaxConnection(threading.Thread):
         self.com_thread = CulIoThread(
             device_path,
             baudrate,
-            sent_callback=self._sent_callback)
+            sent_callback=self._sent_callback,
+            auto_ack_address=sender_id)
         self.stop_requested = threading.Event()
         self._pairing_enabled = threading.Event()
         self._paired_devices = paired_devices or []
         self._outstanding_acks = {}
+        # _outstanding_acks is touched from the caller's thread
+        # (set_temperature), the IO thread (_sent_callback) and this thread
+        # (acks, resends).
+        self._acks_lock = threading.RLock()
         self.callback = callback
         self._msg_count = 0
 
@@ -113,6 +128,7 @@ class MaxConnection(threading.Thread):
         LOGGER.debug(
             "Setting temperature for %d to %d %s",
             receiver_id, temperature, mode)
+        self._discard_superseded_set_temperature(receiver_id)
         msg = SetTemperatureMessage(
             counter=self._next_counter(),
             sender_id=self.sender_id,
@@ -120,10 +136,24 @@ class MaxConnection(threading.Thread):
             desired_temperature=float(temperature),
             mode=mode
         )
-        success = self._send_message(msg)
-        if success:
-            self._await_ack(msg)
-        return success
+        return self._send_awaiting_ack(msg)
+
+    def _discard_superseded_set_temperature(self, receiver_id):
+        """A new target for a device makes older unsent or unacknowledged
+        targets for it worthless; sending or repeating them only burns
+        duty cycle and can apply stale values after the new one."""
+        def is_superseded(msg):
+            return (isinstance(msg, SetTemperatureMessage)
+                    and msg.receiver_id == receiver_id)
+
+        with self._acks_lock:
+            for msg in self.com_thread.discard_pending(is_superseded):
+                LOGGER.debug("Dropping superseded unsent message %s", msg)
+            for counter, (_, _, msg) in list(self._outstanding_acks.items()):
+                if is_superseded(msg):
+                    LOGGER.debug(
+                        "No longer awaiting ack for superseded %s", msg)
+                    self._outstanding_acks.pop(counter, None)
 
     def wakeup(self, receiver_id):
         LOGGER.debug("Waking device %d", receiver_id)
@@ -131,13 +161,22 @@ class MaxConnection(threading.Thread):
             sender_id=self.sender_id,
             counter=self._next_counter(),
             receiver_id=receiver_id)
-        success = self._send_message(msg)
-        if success:
+        return self._send_awaiting_ack(msg)
+
+    def _send_awaiting_ack(self, msg):
+        # Register before queueing: the IO thread may send the message (and
+        # call _sent_callback) before _send_message returns.
+        with self._acks_lock:
             self._await_ack(msg)
-        return success
+            if self._send_message(msg):
+                return True
+            self._outstanding_acks.pop(msg.counter, None)
+            return False
 
     def _next_counter(self):
-        self._msg_count += 1
+        # The counter is a single byte on the wire and encode_message does
+        # not truncate, so 256 would produce a malformed frame. Cycle 1..255.
+        self._msg_count = self._msg_count % 0xFF + 1
         return self._msg_count
 
     def _receive_message(self):
@@ -159,10 +198,9 @@ class MaxConnection(threading.Thread):
             LOGGER.error(
                 "Communication with serial device is not established, unable to send a message")
             return False
-        if msg.counter in self._outstanding_acks \
-           and not isinstance(msg, AckMessage):
-            (_, attempt, _) = self._outstanding_acks[msg.counter]
-            LOGGER.debug("Repeating message %s attempt %d", msg, attempt)
+        entry = self._outstanding_acks.get(msg.counter)
+        if entry is not None and not isinstance(msg, AckMessage):
+            LOGGER.debug("Repeating message %s attempt %d", msg, entry[1])
         else:
             LOGGER.debug("Sending message %s", msg)
         self.com_thread.enqueue_command(msg)
@@ -172,31 +210,42 @@ class MaxConnection(threading.Thread):
         self._outstanding_acks[msg.counter] = (None, 1, msg)
 
     def _sent_callback(self, msg):
-        if msg.counter not in self._outstanding_acks:
-            return
-        LOGGER.debug("Message %s was sent, starting timeout for retry.", msg)
-        now = int(time.monotonic())
-        (_, attempt, _) = self._outstanding_acks[msg.counter]
-        self._outstanding_acks[msg.counter] = (now, attempt, msg)
+        with self._acks_lock:
+            entry = self._outstanding_acks.get(msg.counter)
+            if entry is None or entry[2] is not msg:
+                return
+            LOGGER.debug(
+                "Message %s was sent, starting timeout for retry.", msg)
+            now = int(time.monotonic())
+            self._outstanding_acks[msg.counter] = (now, entry[1], msg)
 
     def _resend_message(self):
         now = int(time.monotonic())
-        for counter, (when, attempt,
-                      msg) in self._outstanding_acks.copy().items():
-            if when is None:
-                continue
-            if when + BACKOFF_INTERVAL * attempt > now:
-                continue
-            if attempt == MAX_ATTEMPTS:
-                del self._outstanding_acks[counter]
-                LOGGER.warn("Did not receive an ACK for message %s", msg)
-                continue
-            if self._send_message(msg):
-                self._outstanding_acks[counter] = (None, attempt + 1, msg)
-            else:
-                del self._outstanding_acks[counter]
+        with self._acks_lock:
+            for counter, (when, attempt,
+                          msg) in list(self._outstanding_acks.items()):
+                if when is None:
+                    continue
+                if when + BACKOFF_INTERVAL * attempt > now:
+                    continue
+                if attempt >= MAX_ATTEMPTS:
+                    self._outstanding_acks.pop(counter, None)
+                    LOGGER.warning(
+                        "Did not receive an ACK for message %s", msg)
+                    continue
+                if self._send_message(msg):
+                    self._outstanding_acks[counter] = (None, attempt + 1, msg)
+                else:
+                    self._outstanding_acks.pop(counter, None)
 
     def _send_ack(self, msg):
+        if msg.is_broadcast():
+            # broadcasts (e.g. periodic ThermostatState) expect no ack
+            return
+        if (isinstance(msg, FIRMWARE_ACKED_MESSAGES)
+                and msg.receiver_id == self.sender_id):
+            # already acknowledged by the CUL firmware (auto-ack)
+            return
         if not self.com_thread.has_send_budget:
             LOGGER.debug("Won't sent ack because budget is too low")
             return
@@ -289,8 +338,8 @@ class MaxConnection(threading.Thread):
             self._propagate_thermostat_change(msg)
 
         elif isinstance(msg, AckMessage):
-            if msg.counter in self._outstanding_acks:
-                del self._outstanding_acks[msg.counter]
+            with self._acks_lock:
+                self._outstanding_acks.pop(msg.counter, None)
             if msg.state == "ok":
                 self._propagate_thermostat_change(msg)
 
@@ -302,7 +351,7 @@ class MaxConnection(threading.Thread):
             self._send_ack(msg)
             self._propagate_push_button_state(msg)
 
-        elif isinstance(msg, WallThermostatStateMessage, SetTemperatureMessage, WallThermostatControlMessage):
+        elif isinstance(msg, (WallThermostatStateMessage, SetTemperatureMessage, WallThermostatControlMessage)):
             self._send_ack(msg)
 
         else:

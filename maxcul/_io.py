@@ -23,10 +23,18 @@ class CulIoThread(threading.Thread):
     """Low-level serial communication thread base"""
 
     # pylint: disable=too-many-instance-attributes
-    def __init__(self, device_path, baudrate, sent_callback=None):
+    def __init__(self, device_path, baudrate, sent_callback=None,
+                 auto_ack_address=None):
         super().__init__()
         self.read_queue = queue.Queue()
         self._send_queue = deque([], MAX_QUEUED_COMMANDS)
+        self._send_queue_lock = threading.Lock()
+        # Address the CUL firmware acknowledges on our behalf (culfw "Za").
+        # The firmware answers ShutterContactState, SetTemperature and
+        # PushButtonState addressed to it within ~20 ms and without the 1 s
+        # wake-up preamble -- in time for the sender and at ~9 instead of
+        # ~109 credits of the 1 % duty cycle.
+        self._auto_ack_address = auto_ack_address
         self._device_path = device_path
         self._baudrate = baudrate
         self._stop_requested = threading.Event()
@@ -48,7 +56,24 @@ class CulIoThread(threading.Thread):
 
     def enqueue_command(self, command):
         """Pushes a new command to be sent to the CUL stick onto the queue"""
-        self._send_queue.appendleft(command)
+        with self._send_queue_lock:
+            if len(self._send_queue) == self._send_queue.maxlen:
+                LOGGER.warning(
+                    "Send queue full (%d), dropping oldest pending command %s",
+                    self._send_queue.maxlen, self._send_queue[-1])
+            self._send_queue.appendleft(command)
+
+    def discard_pending(self, predicate):
+        """Removes all not yet sent commands matching predicate.
+
+        Returns the removed commands."""
+        with self._send_queue_lock:
+            removed = [cmd for cmd in self._send_queue if predicate(cmd)]
+            if removed:
+                kept = [cmd for cmd in self._send_queue if not predicate(cmd)]
+                self._send_queue.clear()
+                self._send_queue.extend(kept)
+        return removed
 
     def stop(self, timeout=None):
         """Stops the loop of this thread and waits for it to exit"""
@@ -109,7 +134,8 @@ class CulIoThread(threading.Thread):
 
     def _send_pending_message(self):
         try:
-            pending_message = self._send_queue.pop()
+            with self._send_queue_lock:
+                pending_message = self._send_queue.pop()
         except IndexError:
             return
         try:
@@ -121,7 +147,8 @@ class CulIoThread(threading.Thread):
                 if command.startswith("Zs"):
                     self._remaining_budget -= COMMAND_CHARACTER_WEIGHT * len(command)
             else:
-                self._send_queue.append(pending_message)
+                with self._send_queue_lock:
+                    self._send_queue.append(pending_message)
                 self._writeline(COMMAND_REQUEST_BUDGET)
         except Exception as err:
             LOGGER.error(
@@ -194,6 +221,10 @@ class CulIoThread(threading.Thread):
         # disable FHT mode by setting station to 0000
         self._writeline("T01")
         time.sleep(0.3)
+        # let the firmware acknowledge messages addressed to us
+        if self._auto_ack_address:
+            self._writeline("Za%06X" % int(self._auto_ack_address))
+            time.sleep(0.3)
         # request first budget
         self._writeline(COMMAND_REQUEST_BUDGET)
         time.sleep(0.3)

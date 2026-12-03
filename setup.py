@@ -22,12 +22,15 @@ long_description = read('README.md')
 
 setup(
     name='pymaxcul',
-    version='0.1.14',
+    version='0.1.15',
     url='https://github.com/maufl/pymaxcul',
     license='BSD License',
     author='Markus Ullmann, Karl Wolffgang, Felix Maurer',
     tests_require=['pytest>=3.0.5'],
-    install_requires=['pyserial>=3.1.1'],
+    install_requires=[
+        'pyserial>=3.1.1',
+        'standard-telnetlib; python_version >= "3.13"',
+    ],
     author_email='github@maufl.de',
     description='Talk to eq-3 MAX! devices using a CUL stick',
     long_description=long_description,
